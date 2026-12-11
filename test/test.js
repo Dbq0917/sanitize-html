@@ -1893,4 +1893,93 @@ describe('sanitizeHtml', function() {
 
     assert.equal(sanitizedHtmlPreservedAttrsTrue, sanitizedHtmlPreservedAttrsFalse);
   });
+  it('preserves a pasted four-row, eight-cell table skeleton', () => {
+    const table = '<table><tbody>' + Array.from({ length: 4 }, (_, row) => {
+      const cells = Array.from({ length: 2 }, (_, column) => {
+        return `<td>cell-${row + 1}-${column + 1}</td>`;
+      }).join('');
+      return `<tr>${cells}</tr>`;
+    }).join('') + '</tbody></table>';
+
+    const output = sanitizeHtml(table, {
+      allowedTags: [ 'table', 'tbody', 'tr', 'td' ],
+      allowedAttributes: {
+        table: [ 'class' ],
+        td: [ 'colspan', 'rowspan' ]
+      }
+    });
+
+    assert.equal((output.match(/<tr>/g) || []).length, 4);
+    assert.equal((output.match(/<td>/g) || []).length, 8);
+    assert.ok(output.includes('<td>cell-4-2</td>'));
+  });
+  it('restores canonical SVG viewBox when parser lowercases attribute names', () => {
+    const output = sanitizeHtml('<svg VIEWBOX="0 0 24 24" WIDTH="24"><path d="M0 0"></path></svg>', {
+      allowedTags: [ 'svg', 'path' ],
+      allowedAttributes: {
+        svg: [ 'viewBox' ],
+        path: [ 'd' ]
+      },
+      parser: {
+        lowerCaseTags: true,
+        lowerCaseAttributeNames: true
+      }
+    });
+
+    assert.equal(output, '<svg viewBox="0 0 24 24"><path d="M0 0"></path></svg>');
+  });
+  it('keeps the three required paste styles while removing dangerous CSS values', () => {
+    const safeStyle = '<p style="color:#ff0000;font-weight:700;text-align:center">红字</p>';
+    const styleOptions = {
+      allowedTags: [ 'p', 'span' ],
+      allowedAttributes: {
+        p: [ 'style' ],
+        span: [ 'style' ]
+      },
+      allowedStyles: {
+        '*': {
+          color: [ /^#ff0000$/i ],
+          'font-weight': [ /^700$/ ],
+          'text-align': [ /^center$/ ]
+        }
+      }
+    };
+
+    assert.equal(
+      sanitizeHtml(safeStyle, styleOptions),
+      '<p style="color:#ff0000;font-weight:700;text-align:center">红字</p>'
+    );
+
+    const malicious = '<span style="background:url(javascript:alert(1));width:expression(alert(1))">x</span>';
+    const output = sanitizeHtml(malicious, {
+      allowedTags: [ 'span' ],
+      allowedAttributes: {
+        span: [ 'style' ]
+      }
+    });
+
+    assert.equal(output, '<span>x</span>');
+    assert.ok(!/javascript:|expression\s*\(/i.test(output));
+
+    const obfuscatedStyle = sanitizeHtml('<span style="color:red;width:expr/**/ession(alert(1))">x</span>', {
+      allowedTags: [ 'span' ],
+      allowedAttributes: {
+        span: [ 'style' ]
+      }
+    });
+    assert.equal(obfuscatedStyle, '<span style="color:red">x</span>');
+  });
+  it('removes event handlers and foreignObject script containers even if broadly allowed', () => {
+    const input = '<p onclick="alert(1)" onbegin="alert(2)">o</p><svg><foreignObject><body xmlns="http://www.w3.org/1999/xhtml"><script>alert(3)</script></body></foreignObject></svg>';
+    const output = sanitizeHtml(input, {
+      allowedTags: [ 'p', 'svg', 'foreignObject', 'body', 'animate' ],
+      allowedAttributes: {
+        svg: [ 'viewBox' ],
+        '*': [ 'style', 'onclick', 'onbegin' ]
+      }
+    });
+
+    assert.equal(output, '<p>o</p><svg></svg>');
+    assert.ok(!/onclick\s*=|onbegin\s*=|<\/?foreignobject|<script/i.test(output));
+  });
 });

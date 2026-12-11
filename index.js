@@ -11,6 +11,20 @@ const mediaTags = [
 ];
 // Tags that are inherently vulnerable to being used in XSS attacks.
 const vulnerableTags = [ 'script', 'style' ];
+const eventHandlerAttributePattern = /^on[a-z0-9_-]+$/i;
+const forcedDropTags = new Set([ 'foreignobject' ]);
+const unsafeCssPropertyPattern = /^(?:behavior|-ms-behavior|moz-binding|binding)$/i;
+const dangerousCssValuePatterns = [
+  /javascript\s*:/i,
+  /vbscript\s*:/i,
+  /expression\s*\(/i,
+  /@import\b/i,
+  /(?:^|[\s;{])behavior\s*:/i,
+  /-ms-behavior\s*:/i,
+  /moz-binding\s*:/i,
+  /data:text\/html/i,
+  /data:application\/(?:javascript|x-javascript)/i
+];
 
 function each(obj, cb) {
   if (obj) {
@@ -45,6 +59,131 @@ function isEmptyObject(obj) {
   return true;
 }
 
+function canonicalAttributeName(attributeName) {
+  if (/^viewbox$/i.test(attributeName)) {
+    return 'viewBox';
+  }
+  return attributeName;
+}
+
+function stripCssComments(value) {
+  return String(value).replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+function decodeCssEscapes(value) {
+  let decoded = '';
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index];
+    if (character !== '\\' || index + 1 >= value.length) {
+      decoded += character;
+      continue;
+    }
+    let hexDigits = '';
+    let nextIndex = index + 1;
+    while (nextIndex < value.length && hexDigits.length < 6 && /[0-9a-fA-F]/.test(value[nextIndex])) {
+      hexDigits += value[nextIndex];
+      nextIndex += 1;
+    }
+    if (hexDigits) {
+      decoded += String.fromCodePoint(parseInt(hexDigits, 16));
+      if (nextIndex < value.length && /[ \t\n\f\r]/.test(value[nextIndex])) {
+        nextIndex += 1;
+      }
+      index = nextIndex - 1;
+    } else {
+      decoded += value[nextIndex];
+      index = nextIndex;
+    }
+  }
+  return decoded;
+}
+
+function cssSourceIsSafe(source) {
+  if (dangerousCssValuePatterns.some(function(pattern) {
+    return pattern.test(source);
+  })) {
+    return false;
+  }
+
+  const urlPattern = /url\(([^)]*)\)/gi;
+  let match;
+  while ((match = urlPattern.exec(source)) !== null) {
+    const url = match[1].trim().replace(/^['"]|['"]$/g, '');
+    const schemeMatch = url.match(/^([a-z][a-z0-9+.-]*):/i);
+    if (schemeMatch) {
+      const scheme = schemeMatch[1].toLowerCase();
+      if (scheme === 'javascript' || scheme === 'vbscript' || scheme === 'file') {
+        return false;
+      }
+      if (scheme === 'data' && !/^data:image\//i.test(url)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function cssValueIsSafe(value) {
+  const withoutComments = stripCssComments(value);
+  const compactSource = withoutComments.replace(/\s+/g, '');
+  const decodedSource = decodeCssEscapes(withoutComments).replace(/\s+/g, '');
+  return cssSourceIsSafe(compactSource) && cssSourceIsSafe(decodedSource);
+}
+
+function cssDeclarationIsSafe(property, value) {
+  return !unsafeCssPropertyPattern.test(String(property || '')) && cssValueIsSafe(value);
+}
+
+function splitInlineStyleDeclarations(style) {
+  const declarations = [];
+  let start = 0;
+  let quote = '';
+  let parenthesisDepth = 0;
+
+  for (let index = 0; index < style.length; index += 1) {
+    const character = style[index];
+    if (quote) {
+      if (character === quote && style[index - 1] !== '\\') {
+        quote = '';
+      }
+      continue;
+    }
+    if (character === '"' || character === '\'') {
+      quote = character;
+    } else if (character === '(') {
+      parenthesisDepth += 1;
+    } else if (character === ')') {
+      parenthesisDepth = Math.max(0, parenthesisDepth - 1);
+    } else if (character === ';' && parenthesisDepth === 0) {
+      declarations.push(style.slice(start, index));
+      start = index + 1;
+    }
+  }
+  declarations.push(style.slice(start));
+  return declarations;
+}
+
+function sanitizeInlineStyle(style) {
+  const keptDeclarations = [];
+  splitInlineStyleDeclarations(String(style || '')).forEach(function(declarationText) {
+    const declaration = declarationText.trim();
+    if (!declaration) {
+      return;
+    }
+    const colonIndex = declaration.indexOf(':');
+    if (colonIndex === -1) {
+      return;
+    }
+    const property = declaration.slice(0, colonIndex).trim().toLowerCase();
+    const value = declaration.slice(colonIndex + 1).trim();
+    if (!/^-?[a-z][a-z0-9-]*$/i.test(property) || !cssDeclarationIsSafe(property, value)) {
+      return;
+    }
+    keptDeclarations.push(property + ':' + value);
+  });
+  return keptDeclarations.join(';');
+}
+
 function stringifySrcset(parsedSrcset) {
   return parsedSrcset.map(function(part) {
     if (!part.url) {
@@ -74,6 +213,21 @@ module.exports = sanitizeHtml;
 // We exclude the empty string because it's impossible to get to the after
 // attribute name state with an empty attribute name buffer.
 const VALID_HTML_ATTRIBUTE_NAME = /^[^\0\t\n\f\r /<=>]+$/;
+const HTML_ESCAPE_PATTERN = /[&<>]/g;
+const HTML_ESCAPE_QUOTE_PATTERN = /[&<>"]/g;
+
+function escapeHtmlCharacter(character) {
+  if (character === '&') {
+    return '&amp;';
+  }
+  if (character === '<') {
+    return '&lt;';
+  }
+  if (character === '>') {
+    return '&gt;';
+  }
+  return '&quot;';
+}
 
 // Ignore the _recursing flag; it's there for recursive
 // invocation as a guard against this exploit:
@@ -90,6 +244,7 @@ function sanitizeHtml(html, options, _recursing) {
   let result = '';
   // Used for hot swapping the result variable with an empty string in order to "capture" the text written to it.
   let tempResult = '';
+  const inlineStyleCache = new Map();
 
   function Frame(tag, attribs) {
     const that = this;
@@ -117,9 +272,17 @@ function sanitizeHtml(html, options, _recursing) {
 
   options = Object.assign({}, sanitizeHtml.defaults, options);
   options.parser = Object.assign({}, htmlParserDefaults, options.parser);
+  const collectFrameDetails = typeof options.exclusiveFilter === 'function';
 
   const tagAllowed = function (name) {
     return options.allowedTags === false || (options.allowedTags || []).indexOf(name) > -1;
+  };
+
+  const attributeListIncludes = function(list, attributeName, lowerAttributeName) {
+    const normalizedAttributeName = lowerAttributeName || attributeName.toLowerCase();
+    return list.indexOf(attributeName) !== -1 || list.some(function(entry) {
+      return typeof entry === 'string' && entry.toLowerCase() === normalizedAttributeName;
+    });
   };
 
   // vulnerableTags
@@ -155,7 +318,7 @@ function sanitizeHtml(html, options, _recursing) {
         }
       });
       if (globRegex.length) {
-        allowedAttributesGlobMap[tag] = new RegExp('^(' + globRegex.join('|') + ')$');
+        allowedAttributesGlobMap[tag] = new RegExp('^(' + globRegex.join('|') + ')$', 'i');
       }
     });
   }
@@ -187,7 +350,7 @@ function sanitizeHtml(html, options, _recursing) {
         }
       });
       if (globRegex.length) {
-        allowedClassesGlobMap[tag] = new RegExp('^(' + globRegex.join('|') + ')$');
+        allowedClassesGlobMap[tag] = new RegExp('^(' + globRegex.join('|') + ')$', 'i');
       }
     }
   });
@@ -264,11 +427,13 @@ function sanitizeHtml(html, options, _recursing) {
         }
       }
 
-      if (!tagAllowed(name) || (options.disallowedTagsMode === 'recursiveEscape' && !isEmptyObject(skipMap)) || (options.nestingLimit != null && depth >= options.nestingLimit)) {
+      const normalizedTagName = String(name || '').toLowerCase();
+      const forcedDropTag = forcedDropTags.has(normalizedTagName);
+      if (!tagAllowed(name) || forcedDropTag || (options.disallowedTagsMode === 'recursiveEscape' && !isEmptyObject(skipMap)) || (options.nestingLimit != null && depth >= options.nestingLimit)) {
         skip = true;
         skipMap[depth] = true;
         if (options.disallowedTagsMode === 'discard' || options.disallowedTagsMode === 'completelyDiscard') {
-          if (nonTextTagsArray.indexOf(name) !== -1) {
+          if (nonTextTagsArray.indexOf(name) !== -1 || forcedDropTag) {
             skipText = true;
             skipTextDepth = 1;
           }
@@ -315,6 +480,11 @@ function sanitizeHtml(html, options, _recursing) {
             delete frame.attribs[a];
             return;
           }
+          if (eventHandlerAttributePattern.test(a)) {
+            delete frame.attribs[a];
+            return;
+          }
+          const lowerAttributeName = a.toLowerCase();
           // If the value is empty, check if the attribute is in the allowedEmptyAttributes array.
           // If it is not in the allowedEmptyAttributes array, and it is a known non-boolean attribute, delete it
           // List taken from https://html.spec.whatwg.org/multipage/indices.html#attributes-3
@@ -327,14 +497,14 @@ function sanitizeHtml(html, options, _recursing) {
           // as necessary if there are specific values defined.
           let passedAllowedAttributesMapCheck = false;
           if (!allowedAttributesMap ||
-            (has(allowedAttributesMap, name) && allowedAttributesMap[name].indexOf(a) !== -1) ||
-            (allowedAttributesMap['*'] && allowedAttributesMap['*'].indexOf(a) !== -1) ||
-            (has(allowedAttributesGlobMap, name) && allowedAttributesGlobMap[name].test(a)) ||
-            (allowedAttributesGlobMap['*'] && allowedAttributesGlobMap['*'].test(a))) {
+            (has(allowedAttributesMap, name) && attributeListIncludes(allowedAttributesMap[name], a, lowerAttributeName)) ||
+            (allowedAttributesMap['*'] && attributeListIncludes(allowedAttributesMap['*'], a, lowerAttributeName)) ||
+            (has(allowedAttributesGlobMap, name) && (allowedAttributesGlobMap[name].test(a) || allowedAttributesGlobMap[name].test(lowerAttributeName))) ||
+            (allowedAttributesGlobMap['*'] && (allowedAttributesGlobMap['*'].test(a) || allowedAttributesGlobMap['*'].test(lowerAttributeName)))) {
             passedAllowedAttributesMapCheck = true;
           } else if (allowedAttributesMap && allowedAttributesMap[name]) {
             for (const o of allowedAttributesMap[name]) {
-              if (isPlainObject(o) && o.name && (o.name === a)) {
+              if (isPlainObject(o) && o.name && (o.name === a || String(o.name).toLowerCase() === lowerAttributeName)) {
                 passedAllowedAttributesMapCheck = true;
                 let newValue = '';
                 if (o.multiple === true) {
@@ -358,14 +528,18 @@ function sanitizeHtml(html, options, _recursing) {
             }
           }
           if (passedAllowedAttributesMapCheck) {
-            if (options.allowedSchemesAppliedToAttributes.indexOf(a) !== -1) {
+            const schemeAttributeIsConfigured = options.allowedSchemesAppliedToAttributes.indexOf(a) !== -1 ||
+              options.allowedSchemesAppliedToAttributes.some(function(attribute) {
+                return String(attribute).toLowerCase() === lowerAttributeName;
+              });
+            if (schemeAttributeIsConfigured) {
               if (naughtyHref(name, value)) {
                 delete frame.attribs[a];
                 return;
               }
             }
 
-            if (name === 'script' && a === 'src') {
+            if (String(name || '').toLowerCase() === 'script' && lowerAttributeName === 'src') {
 
               let allowed = true;
 
@@ -391,7 +565,7 @@ function sanitizeHtml(html, options, _recursing) {
               }
             }
 
-            if (name === 'iframe' && a === 'src') {
+            if (String(name || '').toLowerCase() === 'iframe' && lowerAttributeName === 'src') {
               let allowed = true;
               try {
                 const parsed = parseUrl(value);
@@ -420,7 +594,7 @@ function sanitizeHtml(html, options, _recursing) {
                 return;
               }
             }
-            if (a === 'srcset') {
+            if (lowerAttributeName === 'srcset') {
               try {
                 let parsed = parseSrcset(value);
                 parsed.forEach(function(value) {
@@ -446,7 +620,7 @@ function sanitizeHtml(html, options, _recursing) {
                 return;
               }
             }
-            if (a === 'class') {
+            if (lowerAttributeName === 'class') {
               const allowedSpecificClasses = allowedClassesMap[name];
               const allowedWildcardClasses = allowedClassesMap['*'];
               const allowedSpecificClassesGlob = allowedClassesGlobMap[name];
@@ -471,22 +645,31 @@ function sanitizeHtml(html, options, _recursing) {
                 return;
               }
             }
-            if (a === 'style') {
+            if (lowerAttributeName === 'style') {
               if (options.parseStyleAttributes) {
-                try {
-                  const abstractSyntaxTree = postcssParse(name + ' {' + value + '}', { map: false });
-                  const filteredAST = filterCss(abstractSyntaxTree, options.allowedStyles);
-
-                  value = stringifyStyleAttributes(filteredAST);
-
-                  if (value.length === 0) {
+                const styleCacheKey = name + '\u0000' + value;
+                if (inlineStyleCache.has(styleCacheKey)) {
+                  value = inlineStyleCache.get(styleCacheKey);
+                } else {
+                  try {
+                    if (options.allowedStyles) {
+                      const abstractSyntaxTree = postcssParse(name + ' {' + value + '}', { map: false });
+                      const filteredAST = filterCss(abstractSyntaxTree, options.allowedStyles);
+                      value = stringifyStyleAttributes(filteredAST);
+                    } else {
+                      value = sanitizeInlineStyle(value);
+                    }
+                    inlineStyleCache.set(styleCacheKey, value);
+                  } catch (e) {
+                    if (typeof window !== 'undefined') {
+                      console.warn('Failed to parse "' + name + ' {' + value + '}' + '", If you\'re running this in a browser, we recommend to disable style parsing: options.parseStyleAttributes: false, since this only works in a node environment due to a postcss dependency, More info: https://github.com/apostrophecms/sanitize-html/issues/547');
+                    }
+                    inlineStyleCache.set(styleCacheKey, '');
                     delete frame.attribs[a];
                     return;
                   }
-                } catch (e) {
-                  if (typeof window !== 'undefined') {
-                    console.warn('Failed to parse "' + name + ' {' + value + '}' + '", If you\'re running this in a browser, we recommend to disable style parsing: options.parseStyleAttributes: false, since this only works in a node environment due to a postcss dependency, More info: https://github.com/apostrophecms/sanitize-html/issues/547');
-                  }
+                }
+                if (value.length === 0) {
                   delete frame.attribs[a];
                   return;
                 }
@@ -494,7 +677,7 @@ function sanitizeHtml(html, options, _recursing) {
                 throw new Error('allowedStyles option cannot be used together with parseStyleAttributes: false.');
               }
             }
-            result += ' ' + a;
+            result += ' ' + canonicalAttributeName(a);
             if (value && value.length) {
               result += '="' + escapeHtml(value, true) + '"';
             } else if (options.allowedEmptyAttributes.includes(a)) {
@@ -556,7 +739,9 @@ function sanitizeHtml(html, options, _recursing) {
       }
       if (stack.length) {
         const frame = stack[stack.length - 1];
-        frame.text += text;
+        if (collectFrameDetails) {
+          frame.text += text;
+        }
       }
     },
     onclosetag: function(name, isImplied) {
@@ -592,7 +777,9 @@ function sanitizeHtml(html, options, _recursing) {
       if (skip) {
         delete skipMap[depth];
         if (options.disallowedTagsMode === 'discard' || options.disallowedTagsMode === 'completelyDiscard') {
-          frame.updateParentNodeText();
+          if (collectFrameDetails) {
+            frame.updateParentNodeText();
+          }
           return;
         }
         tempResult = result;
@@ -621,8 +808,10 @@ function sanitizeHtml(html, options, _recursing) {
         }
       }
 
-      frame.updateParentNodeMediaChildren();
-      frame.updateParentNodeText();
+      if (collectFrameDetails) {
+        frame.updateParentNodeMediaChildren();
+        frame.updateParentNodeText();
+      }
 
       if (
         // Already output />
@@ -675,10 +864,7 @@ function sanitizeHtml(html, options, _recursing) {
       s = s + '';
     }
     if (options.parser.decodeEntities) {
-      s = s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      if (quote) {
-        s = s.replace(/"/g, '&quot;');
-      }
+      return s.replace(quote ? HTML_ESCAPE_QUOTE_PATTERN : HTML_ESCAPE_PATTERN, escapeHtmlCharacter);
     }
     // TODO: this is inadequate because it will pass `&0;`. This approach
     // will not work, each & must be considered with regard to whether it
@@ -792,6 +978,11 @@ function sanitizeHtml(html, options, _recursing) {
 
     if (selectedRule) {
       abstractSyntaxTree.nodes[0].nodes = astRules.nodes.reduce(filterDeclarations(selectedRule), []);
+    } else {
+      abstractSyntaxTree.nodes[0].nodes = astRules.nodes.filter(function(attributeObject) {
+        return attributeObject.type === 'declaration' &&
+          cssDeclarationIsSafe(attributeObject.prop, attributeObject.value);
+      });
     }
 
     return abstractSyntaxTree;
@@ -835,7 +1026,7 @@ function sanitizeHtml(html, options, _recursing) {
           return regularExpression.test(attributeObject.value);
         });
 
-        if (matchesRegex) {
+        if (matchesRegex && cssDeclarationIsSafe(attributeObject.prop, attributeObject.value)) {
           allowedDeclarationsList.push(attributeObject);
         }
       }
